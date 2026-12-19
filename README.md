@@ -29,6 +29,12 @@ Pyjoyment, and a coroutine of Pyjoyment awaits anything of Trio. Outside of
 one, `Pyjo.IOLoop.start()` runs a run of Trio of the reactor itself, in the
 guest mode of Trio, for as long as it runs.
 
+A coroutine of Pyjoyment is an `async def` action, subscriber, hook, timer or
+callback of `then`. A library of anyio, as Starlette and FastAPI, which
+`Pyjo.App.ASGI` runs, takes the backend of Trio of anyio. A coroutine that
+needs the event loop of asyncio, as one that awaits `asyncio.sleep`, fails with
+`no running event loop`.
+
 ## Installation
 
 From [PyPI](https://pypi.org/project/Pyjo-Reactor-Trio/), with
