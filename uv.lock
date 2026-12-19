@@ -427,7 +427,7 @@ docs = ">=3.14"
 
 [package.metadata]
 requires-dist = [
-    { name = "pyjoyment", specifier = ">=0.4.0" },
+    { name = "pyjoyment", specifier = ">=0.6.0" },
     { name = "trio", specifier = ">=0.35.0" },
 ]
 
