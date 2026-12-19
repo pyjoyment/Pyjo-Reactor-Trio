@@ -57,7 +57,12 @@ return right away, as Trio does not nest its runs, a promise of Pyjoyment is
 awaited in a task of Trio, :meth:`Pyjo.Promise.Pyjo_Promise.wait` returns at
 once, and a blocking request of :mod:`Pyjo.UserAgent` raises
 :class:`RuntimeError`. A coroutine of Pyjoyment, as an ``async def`` action,
-is a task of that run, where it can await anything of Trio. An exception of a
+subscriber, hook, timer or callback of ``then``, is a task of that run, where it
+can await anything of Trio, and so can a library of anyio, as Starlette and
+FastAPI that :mod:`Pyjo.App.ASGI` runs, on the backend of Trio of anyio. One
+that needs the event loop of :mod:`asyncio`, as one that awaits
+:func:`asyncio.sleep`, fails with :class:`RuntimeError` of :mod:`asyncio`, *no
+running event loop*. An exception of a
 callback that no ``error`` event handles ends that run with
 :class:`trio.TrioInternalError`, as Trio does for a crashed system task.
 
