@@ -143,6 +143,22 @@ The docstring of the module says what a user sees; this is how and why.
   of Pyjoyment fails on: each gets an empty job with `IDLE_TIMEOUT` 0, so its
   next wait times out at once, and is joined. Trio has no API for either, so
   both break if Trio renames them.
+- **First step of a subscriber, with private API of Trio.** `run_subscriber`
+  runs the first step of the coroutine of a subscriber or of a hook at once, as
+  Mojo runs an `async sub`, so that it reads what the event gives it, as the
+  transaction in a hook of `after_dispatch`, which Trio cannot do for a task:
+  a task starts with the next batch of the run. The step runs outside a task
+  of Trio, as `_outside_task` deletes `task` of
+  `trio._core._run_context.GLOBAL_RUN_CONTEXT` for it, so that `awaitable`
+  yields the promise of Pyjoyment, as the base class does, and a primitive of
+  Trio raises `RuntimeError` at `current_task`, before it registers the task
+  of the caller, which would be rescheduled while it runs, a
+  `TrioInternalError`; a flag of the reactor for `awaitable` alone would not
+  stop that. The task of the coroutine waits for that promise and goes on.
+  Running the step as the new task itself would copy the step of the scheduler
+  of Trio, nested in the step of another task. `run_coroutine` keeps a task
+  from the start, where a coroutine, as an action, awaits anything of Trio
+  first. Trio has no API for it, so it breaks if Trio renames it.
 - Trio is pure Python, on CPython and PyPy, so the matrix of Tests has 3.12 to
   3.15, the free-threaded build and PyPy, as the one of Pyjo-Reactor-Twisted.
 

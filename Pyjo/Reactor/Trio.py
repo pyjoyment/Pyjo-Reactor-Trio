@@ -62,9 +62,13 @@ can await anything of Trio, and so can a library of anyio, as Starlette and
 FastAPI that :mod:`Pyjo.App.ASGI` runs, on the backend of Trio of anyio. One
 that needs the event loop of :mod:`asyncio`, as one that awaits
 :func:`asyncio.sleep`, fails with :class:`RuntimeError` of :mod:`asyncio`, *no
-running event loop*. An exception of a
-callback that no ``error`` event handles ends that run with
-:class:`trio.TrioInternalError`, as Trio does for a crashed system task.
+running event loop*. The first step of the coroutine of a subscriber or of a
+hook runs at once, outside a task of Trio, as Mojolicious runs an ``async
+sub``, so that it reads what the event gives it, and it awaits a promise of
+Pyjoyment before anything of Trio, see
+:meth:`~Pyjo_Reactor_Trio.run_subscriber`. An exception of a callback that no
+``error`` event handles ends that run with :class:`trio.TrioInternalError`, as
+Trio does for a crashed system task.
 
 Outside of a run of Trio, :meth:`~Pyjo_Reactor_Trio.start` and
 :meth:`~Pyjo_Reactor_Trio.one_tick` run a run of Trio of the reactor itself,
@@ -103,6 +107,7 @@ import Pyjo.Reactor.Poll
 
 from Pyjo.Reactor import Handle, IOCallback, TimerCallback
 
+import contextlib
 import importlib.metadata
 import itertools
 import math
@@ -366,45 +371,64 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
             self._own()
         token = next(_TASKS)
         self._tasks.add(token)
-        ref = weakref.ref[Pyjo_Reactor_Trio](self)
-        step = weakref.WeakMethod(self._step)
+        return self._task(coro, resolve, reject, token, None)
 
-        # The scope of the cancellation of the task alone, which takes its own trio.Cancelled, and not the one of the end
-        # of the run
-        scope = trio.CancelScope()
+    # Not in Mojolicious: the coroutine of a subscriber, which Mojo runs as an async sub, at once
+    def run_subscriber(
+        self, coro: Coroutine[Any, Any, Any], resolve: Callable[[Any], Any], reject: Callable[[Any], Any]
+    ) -> Callable[[], None]:
+        """::
 
-        async def task() -> None:
-            with scope:
-                try:
-                    result = await _Steps(coro, step)
-                except (Exception, trio.Cancelled) as e:
-                    if (reactor := ref()) is not None:
-                        reactor._tasks.discard(token)
-                    reject(e)
-                    if isinstance(e, trio.Cancelled):
-                        raise
-                    return
-                except BaseException:
-                    if (reactor := ref()) is not None:
-                        reactor._tasks.discard(token)
-                    raise
-                if (reactor := ref()) is not None:
-                    reactor._tasks.discard(token)
-                resolve(result)
+            cancel = reactor.run_subscriber(coro, resolve, reject)
 
-        trio.lowlevel.spawn_system_task(task)
+        Same as :meth:`run_coroutine`, for the coroutine of a subscriber of an
+        event or of a hook, whose first step runs at once, until it first
+        waits, as Mojo runs an ``async sub``, so that it reads what the event
+        gives it while it is there, and the next ones as a task of the run of
+        Trio. Trio starts a task with the next batch of its run only, so the
+        first step runs outside a task of Trio, where the coroutine awaits a
+        promise of Pyjoyment, and anything of Trio raises
+        :class:`RuntimeError` that says so. ::
 
-        # In a task of the run, or at its next tick elsewhere, as between the guest ticks of the own run
-        def cancel() -> None:
-            if (reactor := ref()) is None or (run := reactor._run) is None or run.done or _in_task():
-                scope.cancel()
-                return
-            try:
-                run.token.run_sync_soon(scope.cancel)
-            except trio.RunFinishedError:
-                scope.cancel()
+            # Something of Trio after a promise of Pyjoyment
+            async def after_dispatch(c):
+                path = c.req.url.path
+                await Pyjo.Promise.resolve()
+                await trio.sleep(1)
+        """
+        if self._bind() is None:
+            self._own()
 
-        return cancel
+        # The coroutine is something to watch already, as its first step may run a tick, which ends the own run with
+        # nothing to watch
+        token = next(_TASKS)
+        self._tasks.add(token)
+
+        # Outside a task of Trio, as a primitive of Trio would wait in the task of the caller
+        try:
+            with _outside_task():
+                waiting = coro.send(None)
+        except StopIteration as e:
+            self._tasks.discard(token)
+            self._step()
+            resolve(e.value)
+            return lambda: None
+        except Exception as e:
+            self._tasks.discard(token)
+            self._step()
+            reject(_hint(e))
+            return lambda: None
+        self._step()
+        if not callable(getattr(waiting, 'then', None)):
+            self._tasks.discard(token)
+            coro.close()
+            reject(TypeError(f'{__name__} cannot wait for {waiting!r}'))
+            return lambda: None
+
+        # The step may have ended the run that the reactor had, as one of the application
+        if self._bind() is None:
+            self._own()
+        return self._task(coro, resolve, reject, token, waiting)
 
     def start(self) -> None:
         """::
@@ -695,6 +719,62 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
     def _step(self) -> None:
         self._ticks += 1
 
+    # A coroutine as a task of the run, from its start, or from the promise of its first step, which it reads once it is
+    # settled, as in the base class
+    def _task(
+        self,
+        coro: Coroutine[Any, Any, Any],
+        resolve: Callable[[Any], Any],
+        reject: Callable[[Any], Any],
+        token: int,
+        waiting: Any,
+    ) -> Callable[[], None]:
+        ref = weakref.ref[Pyjo_Reactor_Trio](self)
+        step = weakref.WeakMethod(self._step)
+
+        # The scope of the cancellation of the task alone, which takes its own trio.Cancelled, and not the one of the end
+        # of the run
+        scope = trio.CancelScope()
+
+        async def task() -> None:
+            with scope:
+                try:
+                    cancelled: trio.Cancelled | None = None
+                    if waiting is not None:
+                        try:
+                            await _settled(waiting)
+                        except trio.Cancelled as e:
+                            cancelled = e
+                    result = await _Steps(coro, step, cancelled)
+                except (Exception, trio.Cancelled) as e:
+                    if (reactor := ref()) is not None:
+                        reactor._tasks.discard(token)
+                    reject(e)
+                    if isinstance(e, trio.Cancelled):
+                        raise
+                    return
+                except BaseException:
+                    if (reactor := ref()) is not None:
+                        reactor._tasks.discard(token)
+                    raise
+                if (reactor := ref()) is not None:
+                    reactor._tasks.discard(token)
+                resolve(result)
+
+        trio.lowlevel.spawn_system_task(task)
+
+        # In a task of the run, or at its next tick elsewhere, as between the guest ticks of the own run
+        def cancel() -> None:
+            if (reactor := ref()) is None or (run := reactor._run) is None or run.done or _in_task():
+                scope.cancel()
+                return
+            try:
+                run.token.run_sync_soon(scope.cancel)
+            except trio.RunFinishedError:
+                scope.cancel()
+
+        return cancel
+
     def _timer(self, recurring: bool, after: float, cb: TimerCallback) -> str:
         id = super()._timer(recurring, after, cb)
         self._bind()
@@ -880,6 +960,35 @@ def _fileno(handle: Handle) -> int:
     return fd
 
 
+# Outside the task of Trio that runs, which Trio has no API for: in_trio_task and current_task read the task of the
+# context of the run, so that the reactor awaits a promise as the base class does, and a primitive of Trio raises at
+# once, before it registers the task of the caller to be rescheduled, which would then be rescheduled while it runs
+@contextlib.contextmanager
+def _outside_task() -> Generator[None]:
+    from trio._core._run_context import GLOBAL_RUN_CONTEXT as context  # pyright: ignore[reportPrivateUsage]
+
+    if (task := getattr(context, 'task', None)) is None:
+        yield
+        return
+    del context.task
+    try:
+        yield
+    finally:
+        context.task = task
+
+
+# The error of a primitive of Trio in the first step of a coroutine, which runs outside a task of Trio
+def _hint(e: Exception) -> Exception:
+    if not isinstance(e, RuntimeError) or str(e) != 'must be called from async context':
+        return e
+    hint = RuntimeError(
+        f'{__name__} runs the first step of a coroutine at once, outside a task of Trio, as Mojo runs an async sub, '
+        + 'so the coroutine awaits a promise of Pyjoyment before anything of Trio'
+    ).with_traceback(e.__traceback__)
+    hint.__cause__ = e
+    return hint
+
+
 async def _settled(promise: Any) -> None:
     event = trio.Event()
     promise.then(lambda *values: event.set(), lambda *values: event.set())  # pyright: ignore[reportUnknownLambdaType]
@@ -894,14 +1003,20 @@ async def _settled(promise: Any) -> None:
 
 # A coroutine of Pyjoyment, whose steps are events of the reactor, as one_tick returns after one
 class _Steps:
-    def __init__(self, coro: Coroutine[Any, Any, Any], step: 'weakref.WeakMethod[Callable[[], None]]') -> None:
+    def __init__(
+        self,
+        coro: Coroutine[Any, Any, Any],
+        step: 'weakref.WeakMethod[Callable[[], None]]',
+        error: BaseException | None = None,
+    ) -> None:
         self._coro = coro
+        self._error = error
         self._step = step
 
     def __await__(self) -> Generator[Any, Any, Any]:
         coro = self._coro
-        method: Callable[[Any], Any] = coro.send
-        arg: Any = None
+        method: Callable[[Any], Any] = coro.send if self._error is None else coro.throw
+        arg: Any = self._error
         while True:
             try:
                 result = method(arg)

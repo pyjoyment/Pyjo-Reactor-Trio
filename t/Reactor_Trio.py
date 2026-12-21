@@ -590,6 +590,67 @@ with subtest('Cancellation of a coroutine'):
     is_deeply_ok(got, ['promise cancelled', 'finally', trio.Cancelled], 'in the own run, between its guest ticks')
     reactor.close()
 
+# Not in Mojolicious: the coroutine of a subscriber, whose first step runs at once, outside a task of Trio, as Mojo runs an
+# async sub, and the next ones as a task, in a run of Trio and in the own run of the reactor
+with subtest('Coroutines of subscribers'):
+    got = []
+
+    async def subscriber():
+        got.append('first')
+        await Pyjo.Promise.resolve()
+        await trio.sleep(0.01)
+        got.append(sniffio.current_async_library())
+        return 'value'
+
+    async def application():
+        reactor = Pyjo.Reactor.Trio.new()
+        reactor.run_subscriber(subscriber(), got.append, got.append)
+        got.append('returned')
+        await trio.sleep(0.1)
+
+    trio.run(application)
+    is_deeply_ok(got, ['first', 'returned', 'trio', 'value'], 'first step at once, Trio after a promise')
+
+    got.clear()
+    reactor = Pyjo.Reactor.Trio.new()
+    reactor.run_subscriber(subscriber(), got.append, got.append)
+    got.append('returned')
+    reactor.start()
+    is_deeply_ok(got, ['first', 'returned', 'trio', 'value'], 'in the own run')
+    reactor.close()
+
+    # Something of Trio in the first step raises before it registers the task of the caller, which goes on
+    async def early():
+        await trio.sleep(0.01)
+
+    async def application():
+        reactor = Pyjo.Reactor.Trio.new()
+        reactor.run_subscriber(early(), got.append, got.append)
+        await trio.sleep(0.01)
+        got.append('caller')
+
+    got.clear()
+    trio.run(application)
+    like_ok(
+        str(got[0]),
+        r'^Pyjo\.Reactor\.Trio runs the first step of a coroutine at once, outside a task of Trio, ',
+        'error of Trio in the first step',
+    )
+    is_ok(str(got[0].__cause__), 'must be called from async context', 'with the error of Trio')
+    is_ok(got[1], 'caller', 'the task of the caller goes on')
+
+    # Cancelled where it waits for the promise of its first step
+    async def application():
+        reactor = Pyjo.Reactor.Trio.new()
+        cancel = reactor.run_subscriber(coroutine(waiting()), got.append, lambda reason: got.append(type(reason)))
+        await trio.sleep(0.01)
+        cancel()
+        await trio.sleep(0.01)
+
+    got.clear()
+    trio.run(application)
+    is_deeply_ok(got, ['promise cancelled', 'finally', trio.Cancelled], 'cancelled where it waits')
+
 with subtest('Order of the events'):
     orders = []
     for i in range(20):

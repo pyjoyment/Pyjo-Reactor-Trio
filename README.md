@@ -35,6 +35,20 @@ callback of `then`. A library of anyio, as Starlette and FastAPI, which
 needs the event loop of asyncio, as one that awaits `asyncio.sleep`, fails with
 `no running event loop`.
 
+The coroutine of a subscriber of an event or of a hook runs at once until it
+first waits, as Mojolicious runs an `async sub`, so that it reads what the
+event gives it, as the transaction in a hook of `after_dispatch`. That first
+step runs outside a task of Trio, so it awaits a promise of Pyjoyment before
+anything of Trio, which raises `RuntimeError` there:
+
+```python
+@app.hook('after_dispatch')
+async def after_dispatch(c):
+    path = c.req.url.path
+    await Pyjo.Promise.resolve()
+    await trio.sleep(1)
+```
+
 ## Installation
 
 From [PyPI](https://pypi.org/project/Pyjo-Reactor-Trio/), with
