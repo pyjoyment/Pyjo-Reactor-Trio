@@ -164,17 +164,20 @@ The docstring of the module says what a user sees; this is how and why.
 
 ## Development
 
-The distribution depends on the release of Pyjoyment on PyPI, with the lowest
-version that has what it uses, which `uv.lock` pins. A change of Pyjoyment that
-is not released yet would be its Git repository in `[tool.uv.sources]` of
-`pyproject.toml`, until its release, and not a path to the checkout next to
-this one: uv applies the sources of a dependency of Git, so whoever installs
-the reactor from Git would get a subdirectory of this repository that does not
-exist. Before a release of the reactor, the source goes and the lowest
-version of `dependencies` becomes the release of Pyjoyment that has the
-change, as a wheel carries no sources of uv.
-The tests lay the checkout next to this one over it with `--with-editable`,
-so that they test what is there:
+The distribution depends on the release of Pyjoyment on PyPI. Its lowest
+version is the one that has what the reactor uses, and only `dependencies` of
+`pyproject.toml` names it. A pull request of Renovate that raises it is merged
+when the reactor needs the newer release, and closed otherwise: Lock file
+maintenance moves `uv.lock`, which CI tests with, to the newest release either
+way. A change of Pyjoyment that is not released yet would be its Git repository
+in `[tool.uv.sources]` of `pyproject.toml`, until its release, and not a path
+to the checkout next to this one: uv applies the sources of a dependency of
+Git, so whoever installs the reactor from Git would get a subdirectory of this
+repository that does not exist. Before a release of the reactor, the source
+goes and the lowest version of `dependencies` becomes the release of Pyjoyment
+that has the change, as a wheel carries no sources of uv. The tests lay the
+checkout next to this one over it with `--with-editable`, so that they test
+what is there:
 
 ```sh
 mise exec -- uv sync
