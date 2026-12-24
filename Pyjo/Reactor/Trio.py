@@ -108,6 +108,7 @@ import Pyjo.Reactor.Poll
 from Pyjo.Reactor import Handle, IOCallback, TimerCallback
 
 import contextlib
+import contextvars
 import importlib.metadata
 import itertools
 import math
@@ -156,6 +157,9 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
 
     # Not in Mojolicious: Trio, whose code a finalizer of the garbage collector may interrupt
     event_loop_modules = ('trio',)
+
+    # Not in Mojolicious: a coroutine that the end of the run cancels gets the exception of Trio
+    cancellations = (Pyjo.Reactor.CancelledError, trio.Cancelled)
 
     def __init__(self) -> None:
         """::
@@ -266,7 +270,7 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
         if fd not in self._io:
             self._sequence += 1
             self._order[fd] = self._sequence
-        self._io[fd] = {'cb': cb, 'mode': 0}
+        self._io[fd] = {'cb': cb, 'context': contextvars.copy_context(), 'mode': 0}
         return self.watch(handle, True, True)
 
     @property
@@ -365,13 +369,14 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
         before it, and each step of the coroutine is an event, which ends
         :meth:`one_tick`. It returns a function that cancels the task, with a
         cancel scope of its own, whose coroutine gets :class:`trio.Cancelled`
-        where it waits, and whose promise that it waits for is cancelled.
+        where it waits, and whose promise that it waits for is cancelled. The
+        task has a copy of the context of :mod:`contextvars` of the caller.
         """
         if self._bind() is None:
             self._own()
         token = next(_TASKS)
         self._tasks.add(token)
-        return self._task(coro, resolve, reject, token, None)
+        return self._task(coro, resolve, reject, token, None, contextvars.copy_context())
 
     # Not in Mojolicious: the coroutine of a subscriber, which Mojo runs as an async sub, at once
     def run_subscriber(
@@ -404,10 +409,12 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
         token = next(_TASKS)
         self._tasks.add(token)
 
-        # Outside a task of Trio, as a primitive of Trio would wait in the task of the caller
+        # Outside a task of Trio, as a primitive of Trio would wait in the task of the caller, in the context of the task
+        # that runs the next steps
+        context = contextvars.copy_context()
         try:
             with _outside_task():
-                waiting = coro.send(None)
+                waiting = context.run(coro.send, None)
         except StopIteration as e:
             self._tasks.discard(token)
             self._step()
@@ -428,7 +435,7 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
         # The step may have ended the run that the reactor had, as one of the application
         if self._bind() is None:
             self._own()
-        return self._task(coro, resolve, reject, token, waiting)
+        return self._task(coro, resolve, reject, token, waiting, context)
 
     def start(self) -> None:
         """::
@@ -522,11 +529,11 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
                 bits = ready[fd]
                 if bits & _READABLE and (io := self._io.get(fd)) is not None and io['mode'] & _READABLE:
                     i += 1
-                    if not self._fire('I/O watcher', io['cb'], False):
+                    if not self._fire(io['context'].copy(), 'I/O watcher', io['cb'], False):
                         return
                 if bits & _WRITABLE and (io := self._io.get(fd)) is not None and io['mode'] & _WRITABLE:
                     i += 1
-                    if not self._fire('I/O watcher', io['cb'], True):
+                    if not self._fire(io['context'].copy(), 'I/O watcher', io['cb'], True):
                         return
 
             # Timers (time should not change in between timers)
@@ -536,8 +543,10 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
                     continue
 
                 # Recurring timer
+                context = t['context']
                 if t['recurring']:
                     t['time'] = now + t['after']
+                    context = context.copy()
 
                 # Normal timer
                 else:
@@ -545,7 +554,7 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
 
                 if (cb := t['cb']) is not None:
                     i += 1
-                    if not self._fire('Timer', cb):
+                    if not self._fire(context, 'Timer', cb):
                         return
         finally:
             if i:
@@ -571,11 +580,12 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
             self._pumping -= 1
         self._forget(run)
 
-    # An exception of a callback ends start or one_tick of the own run, as one of Pyjo.Reactor.Poll does, and the run of
-    # the application, which it is raised in
-    def _fire(self, what: str, cb: Any, *args: Any) -> bool:
+    # A callback in its context of contextvars, as that of the ticker is the one of the run. An exception of a callback
+    # ends start or one_tick of the own run, as one of Pyjo.Reactor.Poll does, and the run of the application, which it
+    # is raised in
+    def _fire(self, context: contextvars.Context, what: str, cb: Any, *args: Any) -> bool:
         try:
-            self._try(what, cb, *args)
+            context.run(self._try, what, cb, *args)
         except Exception as e:
             if (run := self._run) is not None and run.own and self._pumping:
                 self._error = e
@@ -728,6 +738,7 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
         reject: Callable[[Any], Any],
         token: int,
         waiting: Any,
+        context: contextvars.Context,
     ) -> Callable[[], None]:
         ref = weakref.ref[Pyjo_Reactor_Trio](self)
         step = weakref.WeakMethod(self._step)
@@ -761,7 +772,8 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
                     reactor._tasks.discard(token)
                 resolve(result)
 
-        trio.lowlevel.spawn_system_task(task)
+        # A system task has the context of the run by default, the same one for the coroutines of every request
+        trio.lowlevel.spawn_system_task(task, context=context)
 
         # In a task of the run, or at its next tick elsewhere, as between the guest ticks of the own run
         def cancel() -> None:

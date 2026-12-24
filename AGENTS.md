@@ -143,6 +143,16 @@ The docstring of the module says what a user sees; this is how and why.
   of Pyjoyment fails on: each gets an empty job with `IDLE_TIMEOUT` 0, so its
   next wait times out at once, and is joined. Trio has no API for either, so
   both break if Trio renames them.
+- **Context variables.** A callback runs in the context of `contextvars` in
+  which it is given, as in `Pyjo.Reactor.Poll`, whose `_timer` keeps it for
+  the timers: `_fire` runs it there, as the ticker is a system task, whose
+  context is the one of the run. A coroutine gets a copy of the context of its
+  caller, with `context` of `spawn_system_task`: without it, Trio gives a
+  system task the context of the run, the same for the coroutines of every
+  request, so that an action would see a variable of another request. The first
+  step of `run_subscriber` and the task of its next ones share one copy.
+- **Cancellations.** `cancellations` names `trio.Cancelled`, so that a
+  coroutine that the end of the run cancels is no unhandled rejected promise.
 - **First step of a subscriber, with private API of Trio.** `run_subscriber`
   runs the first step of the coroutine of a subscriber or of a hook at once, as
   Mojo runs an `async sub`, so that it reads what the event gives it, as the

@@ -11,6 +11,7 @@ import Pyjo.Reactor.Trio  # noqa: E402
 from Pyjo.Loader import load_class  # noqa: E402
 from Pyjo.Test import *  # noqa: E402
 
+import contextvars  # noqa: E402
 import gc  # noqa: E402
 import signal  # noqa: E402
 import socket  # noqa: E402
@@ -650,6 +651,99 @@ with subtest('Coroutines of subscribers'):
     got.clear()
     trio.run(application)
     is_deeply_ok(got, ['promise cancelled', 'finally', trio.Cancelled], 'cancelled where it waits')
+
+# Not in Mojolicious: a callback runs in the context of contextvars in which it is given, one that runs many times in a
+# copy of it each time, and a coroutine in a copy of the one that starts it, in a run of Trio and in the own run
+with subtest('Context variables'):
+    var = contextvars.ContextVar('var', default='none')
+
+    def given(value, start):
+        contextvars.copy_context().run(lambda: (var.set(value), start()))
+
+    # What a callback or a coroutine sees, and sets for nobody else
+    def see(name):
+        got.setdefault(name, []).append(var.get())
+        var.set('changed')
+
+    async def coroutine(name):
+        see(name)
+        await Pyjo.Promise.resolve()
+        await trio.sleep(0)
+        got[name].append(var.get())
+
+    def watch(reactor):
+        def recurring(reactor):
+            see('recurring')
+            if len(got['recurring']) == 2:
+                reactor.remove(ids[0])
+
+        def handle(reactor, writable):
+            see('handle')
+            if len(got['handle']) == 2:
+                reactor.remove(second)
+
+        ids = []
+        given('timer', lambda: reactor.timer(0, lambda reactor: see('timer')))
+        given('recurring', lambda: ids.append(reactor.recurring(0.001, recurring)))
+        given('handle', lambda: reactor.io(second, handle))
+        given('next_tick', lambda: reactor.next_tick(lambda reactor: see('next_tick')))
+        for run in (reactor.run_coroutine, reactor.run_subscriber):
+            for value in ('a', 'b'):
+                name = f'{run.__name__} {value}'
+                given(value, lambda run=run, name=name: run(coroutine(name), lambda value: None, failed.append))
+
+    expected = {
+        'timer': ['timer'],
+        'recurring': ['recurring', 'recurring'],
+        'handle': ['handle', 'handle'],
+        'next_tick': ['next_tick'],
+        'run_coroutine a': ['a', 'changed'],
+        'run_coroutine b': ['b', 'changed'],
+        'run_subscriber a': ['a', 'changed'],
+        'run_subscriber b': ['b', 'changed'],
+    }
+
+    async def application():
+        reactor = Pyjo.Reactor.Trio.new()
+        watch(reactor)
+        await trio.sleep(0.1)
+        got['application'] = var.get()
+
+    first, second = socket.socketpair()
+    with first, second:
+        got, failed = {}, []
+        trio.run(application)
+        is_ok(got.pop('application'), 'none', 'the context of the application is as it was')
+        is_deeply_ok(got, expected, 'in a run of Trio')
+        is_deeply_ok(failed, [], 'no coroutine failed')
+
+        got, failed = {}, []
+        with Pyjo.Reactor.Trio.new() as reactor:
+            watch(reactor)
+            reactor.start()
+        is_deeply_ok(got, expected, 'in the own run')
+        is_deeply_ok(failed, [], 'no coroutine failed')
+        is_ok(var.get(), 'none', 'the context outside is as it was')
+
+# Not in Mojolicious: the promise of a coroutine that the reactor cancels at its close, which nobody has
+with subtest('Coroutines cancelled by the end of the reactor'):
+    script = """
+import Pyjo.IOLoop
+import Pyjo.Reactor.Trio
+import trio
+
+async def wait(reactor):
+    await trio.sleep_forever()
+
+loop = Pyjo.IOLoop.new(reactor=Pyjo.Reactor.Trio.new())
+loop.next_tick(wait)
+loop.timer(0.01, lambda loop: loop.stop())
+loop.start()
+loop.reactor.close()
+"""
+    done = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, timeout=60)
+    is_ok(done.stderr, '', 'no warning of an unhandled rejected promise')
+    is_ok(done.returncode, 0, 'right exit status')
 
 with subtest('Order of the events'):
     orders = []
