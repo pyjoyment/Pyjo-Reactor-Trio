@@ -177,6 +177,10 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
         self._error: BaseException | None = None
         self._finalizer: weakref.finalize[..., Any] | None = None
 
+        # Whether start or one_tick runs, to the end of the own run, and an INT that came then
+        self._ticking = False
+        self._interrupted = False
+
         # The watchers of the handles, readable and writable, the order in which the handles were
         # added, and the handles that the watchers found ready, 1 readable and 2 writable, for the next round
         self._watchers: dict[int, list[_Watcher | None]] = {}
@@ -302,6 +306,7 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
             return
 
         # Just one tick
+        ticking, self._ticking = self._ticking, True
         running = self._running
         if not running:
             self._running = 1
@@ -314,9 +319,12 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
             ticks = self._ticks
             self._pump(lambda: self._ticks != ticks or not self._running or self._error is not None)
         finally:
-            if not running:
-                self._running = running
-                self._end()
+            try:
+                if not running:
+                    self._running = running
+                    self._end()
+            finally:
+                self._ticking = ticking
 
     def remove(self, remove: Handle | str) -> bool:
         """::
@@ -453,6 +461,7 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
         if self._foreign() or self._pumping:
             return
 
+        ticking, self._ticking = self._ticking, True
         running = self._running
         self._running = running + 1
         try:
@@ -461,9 +470,12 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
                 return self.stop()
             self._pump(lambda: not self._running or self._error is not None or not self._watching())
         finally:
-            self._running = running
-            if not running:
-                self._end()
+            try:
+                self._running = running
+                if not running:
+                    self._end()
+            finally:
+                self._ticking = ticking
 
     def watch(self, handle: Handle, read: bool, write: bool) -> Self:
         """::
@@ -580,13 +592,17 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
             self._pumping -= 1
         self._forget(run)
 
+        # An INT that the handler of Trio gave the run while it ended
+        if isinstance(result := run.outcome, outcome.Error) and isinstance(result.error, KeyboardInterrupt):
+            raise result.error
+
     # A callback in its context of contextvars, as that of the ticker is the one of the run. An exception of a callback
     # ends start or one_tick of the own run, as one of Pyjo.Reactor.Poll does, and the run of the application, which it
     # is raised in
     def _fire(self, context: contextvars.Context, what: str, cb: Any, *args: Any) -> bool:
         try:
             context.run(self._try, what, cb, *args)
-        except Exception as e:
+        except BaseException as e:
             if (run := self._run) is not None and run.own and self._pumping:
                 self._error = e
                 return False
@@ -610,7 +626,26 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
     def _halted(self) -> bool:
         if (run := self._run) is None or not run.own:
             return False
-        return (until := self._until) is None or until()
+        return self._interrupted or (until := self._until) is None or until()
+
+    # An INT of Ctrl-C while start or one_tick runs, from the handler of the signal, ends the rounds and wakes up the
+    # pump, whose queue takes a put in the middle of anything; the one that runs the reactor raises KeyboardInterrupt
+    # once start or one_tick has returned. The handler that Trio has set for an own run that began before, as of a
+    # coroutine, gives way to the default one, which the one that runs the reactor replaces. Trio has no API for it
+    def _interruptible(self) -> bool:
+        if (run := self._run) is not None and run.own and not run.done:
+            from trio._core._run import GLOBAL_RUN_CONTEXT as context  # pyright: ignore[reportPrivateUsage]
+
+            if (runner := getattr(context, 'runner', None)) is not None:
+                runner.ki_manager.close()
+        return True
+
+    def _interrupt(self) -> bool:
+        if self._ticking:
+            self._interrupted = True
+            if (run := self._run) is not None and run.own:
+                run.queue.put(lambda: None)
+        return self._ticking
 
     def _own(self) -> _Run:
         if (run := self._bind()) is not None:
@@ -664,11 +699,18 @@ class Pyjo_Reactor_Trio(Pyjo.Reactor.Poll.object):
             self._gate = None
             gate.set()
         try:
-            while not run.done and not until():
+            while not run.done and not self._interrupted and not until():
                 if Pyjo.Reactor._DEFERRED.get(threading.get_ident()):  # pyright: ignore[reportPrivateUsage]
                     Pyjo.Reactor._drain()  # pyright: ignore[reportPrivateUsage]
                     continue
-                run.queue.get()()
+
+                # Half a second at most, as the reactor of poll waits, for a signal that came right before the wait, whose
+                # handler Python runs after it
+                try:
+                    tick = run.queue.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                tick()
         finally:
             self._pumping -= 1
             self._until = None

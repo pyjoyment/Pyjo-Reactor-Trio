@@ -124,6 +124,19 @@ The docstring of the module says what a user sees; this is how and why.
   the deadline of the ticker through `TrioToken.run_sync_soon`, which is
   signal-safe (`_rearm`, `_deadline`), and the ticker copies `_timers` before
   it looks for the first one, as Poll does.
+- **Ctrl-C.** `Pyjo.IOLoop` and `Pyjo.Promise.wait` set a handler of `SIGINT`
+  of their own where `_interruptible` is true, which calls `_interrupt`: it
+  only sets `_interrupted`, which ends the rounds (`_halted`) and the pump, and
+  puts a job into the queue of the pump, which a `SimpleQueue` takes in the
+  middle of anything. They raise `KeyboardInterrupt` once `start` or `one_tick`
+  has returned, with the run of Trio ended as after `stop`. Trio has a handler
+  of its own, which it sets when a run starts while the default one is there,
+  as a run that a coroutine starts before `start`: `_interruptible` closes it,
+  as its `KeyboardInterrupt` in a frame that Trio protects goes to the main task
+  of the run. Where nobody replaces it, as with `start` of the reactor itself,
+  one that comes while the run ends is only in the outcome of the run, which
+  `_end` raises. The pump waits for half a second at most, as Python runs the
+  handler of a signal that came right before the wait only after it.
 - **Errors.** An exception of a callback that no `error` event handles is
   raised from `start` or `one_tick` of the own run (`_error`), and an error of
   the guest run itself from its outcome. In the run of the application, it
