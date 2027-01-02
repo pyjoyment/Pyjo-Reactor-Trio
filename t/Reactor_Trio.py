@@ -5,6 +5,8 @@ import os
 # Mojo::Reactor::EV where it is installed, and Pyjo.Reactor.detect() prefers Pyjo.Reactor.Asyncio
 os.environ['PYJO_REACTOR'] = 'Pyjo.Reactor.Trio'
 
+import Pyjo.IOLoop  # noqa: E402
+import Pyjo.Promise  # noqa: E402
 import Pyjo.Reactor  # noqa: E402
 import Pyjo.Reactor.Trio  # noqa: E402
 
@@ -442,6 +444,59 @@ with subtest('next_tick from a signal handler'):
     is_ok(err, None, 'no error')
     ok(ticks, 'callbacks of the signal handler')
     reactor.reset()
+
+# Not in Mojolicious: Ctrl-C, which the handler of Trio gives the main task of the own run, also while the run ends, where
+# nothing but the reactor reads the outcome of the run
+with subtest('Ctrl-C'):
+
+    def interrupted(cb):
+        try:
+            cb()
+        except KeyboardInterrupt:
+            return True
+        return False
+
+    def interrupt():
+        signal.raise_signal(signal.SIGINT)
+
+    handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        reactor = Pyjo.Reactor.Trio.new()
+
+        def stop(reactor):
+            reactor._run.token.run_sync_soon(interrupt)
+            reactor.stop()
+
+        reactor.timer(0, stop)
+        ok(interrupted(reactor.start), 'KeyboardInterrupt while the run ends')
+        ok(signal.getsignal(signal.SIGINT) is signal.default_int_handler, 'handler of before')
+        reactor.reset()
+
+        # The own run begins with the coroutine, before the reactor starts
+        async def wait():
+            await Pyjo.Promise.timer(0.01)
+            interrupt()
+            await Pyjo.Promise.timer(5)
+
+        promise = Pyjo.Promise.new(wait())
+        ok(interrupted(promise.wait), 'KeyboardInterrupt in a coroutine')
+        promise.cancel()
+        promise.catch(lambda *reason: None).wait()
+        Pyjo.IOLoop.singleton.reactor.close()
+        ok(signal.getsignal(signal.SIGINT) is signal.default_int_handler, 'handler of before')
+
+        if not hasattr(signal, 'pthread_kill'):
+            skip('signal.pthread_kill is required', 1)
+        else:
+            main = threading.main_thread().ident
+            thread = threading.Timer(0.2, lambda: signal.pthread_kill(main, signal.SIGINT))
+            id = Pyjo.IOLoop.timer(5, lambda loop: loop.stop())
+            thread.start()
+            ok(interrupted(Pyjo.IOLoop.start), 'KeyboardInterrupt while the reactor waits')
+            thread.join()
+            Pyjo.IOLoop.remove(id)
+    finally:
+        signal.signal(signal.SIGINT, handler)
 
 # Not in Mojolicious: a signal handler in the middle of the start of the own run, which Trio binds to the thread before it
 # has its system nursery, where the reactor would take it for the run of the application, as PyPy runs the handler of
